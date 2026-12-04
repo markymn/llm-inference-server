@@ -1,0 +1,45 @@
+[project]
+name = "minillm"
+version = "0.1.0"
+description = "A small, from-scratch LLM inference server: paged KV cache, continuous batching, radix prefix caching."
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "torch>=2.3",
+    "safetensors>=0.4",
+    "tokenizers>=0.19",
+    "huggingface_hub>=0.23",
+]
+
+[project.optional-dependencies]
+# HF transformers is only used as a reference (correctness tests + baseline benchmark),
+# never inside the engine's forward pass.
+ref = ["transformers>=4.43", "accelerate>=0.30"]
+server = ["fastapi>=0.110", "uvicorn>=0.29"]
+dev = ["pytest>=8", "ruff>=0.5", "mypy>=1.10", "numpy"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/minillm"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+check_untyped_defs = true
+files = ["src/minillm"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "model: needs the real Qwen2.5-0.5B weights (downloaded from the HF Hub)",
+]
