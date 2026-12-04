@@ -138,23 +138,31 @@ class Engine:
 
         self.stats.steps += 1
         self.stats.peak_blocks_used = max(self.stats.peak_blocks_used, self.blocks.num_used)
-        fed = sum(s.num_tokens - s.num_cached for s in step.seqs)
+        decoding = [s.num_tokens - s.num_cached == 1 for s in step.seqs]
         if step.is_prefill:
             self.stats.prefill_steps += 1
-            self.stats.prefill_tokens += fed
-        else:
+        if any(decoding):
             self.stats.decode_steps += 1
-            self.stats.decode_tokens += fed
+        for d, n in zip(decoding, step.num_feed, strict=True):
+            if d:
+                self.stats.decode_tokens += n
+            else:
+                self.stats.prefill_tokens += n
 
-        logits = self.runner.run(step.seqs)
-        if step.is_prefill:
-            self.scheduler.cache_computed(step.seqs)  # M6: share prefixes with later arrivals
+        logits = self.runner.run(step.seqs, step.num_feed)
+        if step.is_prefill:  # M6: share prefixes with later arrivals
+            self.scheduler.cache_computed(
+                [s for s, d in zip(step.seqs, decoding, strict=True) if not d]
+            )
+        # A sequence part-way through a chunked prompt has nothing to sample yet.
+        done = [i for i, s in enumerate(step.seqs) if s.num_cached == s.num_tokens]
+        seqs = [step.seqs[i] for i in done]
         tokens = sample(
-            logits,
-            [s.params for s in step.seqs],
-            [self._generators.get(s.request_id) for s in step.seqs],
+            logits[done],
+            [s.params for s in seqs],
+            [self._generators.get(s.request_id) for s in seqs],
         )
-        for seq, tok in zip(step.seqs, tokens, strict=True):
+        for seq, tok in zip(seqs, tokens, strict=True):
             seq.output_ids.append(tok)
             reason = self._finish_reason(seq, tok)
             if reason is not None:

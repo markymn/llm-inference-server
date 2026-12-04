@@ -197,6 +197,72 @@ Cache off and on were rerun back to back after the fix. Same settings; results i
   ratios between engines held. Only the all-AC rerun is reported, and the power source
   is now recorded with every result.
 
+## M8: Chunked prefill (dev machine, Apple M4)
+
+Produced by `bench/run_m8_mps.sh` into `bench/results/m8_chunked_mps.jsonl`, rendered with
+`bench/report.py`. Same model, dtype (bf16), 2 GB KV pool, `max_num_seqs=64`, warmup and
+seeds as M7. 3 runs per row, median across runs, AC power throughout. All rows were
+measured back to back in one session. `chunked-N` means `--chunked-prefill N`, a per-step
+token budget of N.
+
+**workload=mixed, 64 requests, arrivals: Poisson 2 req/s**
+
+| engine | runs | out tok/s | req/s | TTFT p50 ms | TTFT p99 ms | TPOT p50 ms | TPOT p99 ms | KV util mean | prefix hit | peak mem GB |
+|---|---|---|---|---|---|---|---|---|---|---|
+| minillm | 3 | 248.3 | 1.66 | 145 | 349 | 65.2 | 88.2 | 2.8% | n/a | 4.05 |
+| minillm+chunked-256 | 3 | 246.1 | 1.64 | 282 | 618 | 67.5 | 95.2 | 2.8% | n/a | 3.04 |
+| minillm+chunked-512 | 3 | 248.1 | 1.66 | 193 | 523 | 65.3 | 88.0 | 2.7% | n/a | 3.05 |
+
+**workload=chat, 64 requests, arrivals: Poisson 2 req/s**
+
+| engine | runs | out tok/s | req/s | TTFT p50 ms | TTFT p99 ms | TPOT p50 ms | TPOT p99 ms | KV util mean | prefix hit | peak mem GB |
+|---|---|---|---|---|---|---|---|---|---|---|
+| minillm+prefix-cache | 3 | 150.4 | 1.94 | 72 | 291 | 36.4 | 60.2 | 2.3% | 85.3% | 4.05 |
+| minillm+prefix-cache+chunked-256 | 3 | 151.4 | 1.95 | 100 | 341 | 32.2 | 57.1 | 2.1% | 85.3% | 3.05 |
+| minillm+prefix-cache+chunked-512 | 3 | 151.3 | 1.95 | 100 | 253 | 32.3 | 57.2 | 2.1% | 85.3% | 3.05 |
+
+**workload=mixed, 64 requests, arrivals: all at t=0 (offline)**
+
+| engine | runs | out tok/s | req/s | TTFT p50 ms | TTFT p99 ms | TPOT p50 ms | TPOT p99 ms | KV util mean | prefix hit | peak mem GB |
+|---|---|---|---|---|---|---|---|---|---|---|
+| minillm | 3 | 329.0 | 2.20 | 6702 | 9758 | 109.9 | 290.9 | 7.9% | n/a | 4.04 |
+| minillm+chunked-512 | 3 | 312.3 | 2.09 | 5938 | 12157 | 112.6 | 285.9 | 7.0% | n/a | 4.08 |
+
+Environment: platform=macOS-26.0.1-arm64-arm-64bit, python=3.11.18, torch=2.15.0, device=mps, chip=Apple M4, ram_gb=16, power=AC, low_power_mode=0
+
+### What these numbers show
+
+- **Chunked prefill didn't fix TPOT on the mixed workload.** At 2 req/s, TPOT p50 is
+  65.2 ms without chunking, 65.3 ms with a 512 budget, and 67.5 ms with 256. TTFT got
+  worse: p50 went from 145 to 193 and 282 ms, and p99 from 349 to 523 and 618 ms. A new
+  prompt now takes several steps to finish prefilling, and each of those steps also
+  carries the decode batch.
+- **A small TPOT gain on the chat workload with the prefix cache.** TPOT p50 fell from
+  36.4 to 32.2 ms (−11%), but TTFT p50 rose from 72 to 100 ms. The p99 changes (60.2 to
+  57.1 ms) are within this machine's ~6% session-to-session variance.
+- **Offline throughput drops 5%** (329.0 to 312.3 tok/s). Prefill runs in 512-token
+  pieces instead of 4096-token batches, so there are more, smaller forward passes.
+- **Why the win is small here.** Prefill is short on this workload: prompts are at most
+  512 tokens, and only a few arrive per second. So the stalls that chunking removes were
+  never long. Meanwhile a mixed step costs *two* forward passes (decodes, then chunks; see
+  DESIGN.md M8). On MPS a forward pass is dominated by per-kernel launch overhead (~21 ms
+  of non-attention work at batch 32, M7), so the second pass eats most of what chunking
+  saves. The expected payoff needs a single packed forward (a varlen attention kernel)
+  and/or longer prompts. Both are worth retesting on the GPU.
+- **Peak memory** read 3.05 GB with chunking against 4.05 GB without in all four Poisson
+  configurations, but not offline (4.08 vs 4.04 GB). This is the MPS driver's allocated
+  memory, which includes the allocator's cache. I can't attribute the gap to the
+  activation bound with confidence, so it isn't claimed as a win.
+- **Unexplained difference from M7.** This session's unchunked engine measured 329.0 tok/s
+  offline and a TPOT p50 of 65.2 ms at 2 req/s. M7 measured 274.5 tok/s and 90 ms for the
+  same settings, and the unchunked code path is unchanged apart from refactoring. That is
+  a much larger gap than the ~6% variance seen before, and it's unexplained. It
+  reinforces the M7 rule: compare rows within one table, measured back to back. The M7
+  headline numbers stay as measured.
+
+**Decision:** chunked prefill stays in the codebase, tested and token-identical, but
+**off by default**. See "Rejected optimizations".
+
 ## Optimization log
 
 | change | measured by | before | after | kept? |
@@ -217,4 +283,6 @@ The decode-step breakdown that motivated the first change, from
 
 ## Rejected optimizations
 
-(none yet)
+| change | measured by | result | why rejected |
+|---|---|---|---|
+| Chunked prefill **on by default** (budget 256 or 512 tokens per step) | `bench/run_m8_mps.sh`, back to back | mixed @2 req/s: TPOT p50 unchanged (65.2 → 65.3 ms at 512), TTFT p50 145 → 193 ms; chat @2 req/s with prefix cache: TPOT p50 36.4 → 32.2 ms, TTFT p50 72 → 100 ms; offline throughput −5% | On this machine and these workloads it trades TTFT and throughput for little or no TPOT. Kept as an option (`--chunked-prefill N`), to retest on the GPU with longer prompts.

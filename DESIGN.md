@@ -609,3 +609,72 @@ is. With open-loop arrivals, queueing shows up honestly as TTFT. HF static batch
   was plugged in mid-run. The matrix was rerun entirely on AC, and power source and Low
   Power Mode are now recorded in every result.
 - *Variance between sessions* is about 6%. Only rows measured back to back are compared.
+
+## M8 (stretch): Chunked prefill
+
+**Problem.** In the M4 scheduler a waiting prompt always wins. Its prefill step runs
+alone, up to `max_prefill_tokens=4096` tokens, while every running sequence waits. Under
+load, decodes stall whenever requests arrive, and TPOT shows it (M7).
+
+**Design.** Enabled with `SchedulerConfig(chunked_prefill=True, max_num_batched_tokens=N)`
+(`--chunked-prefill N` on the server and in `bench/run_bench.py`). Each step has a budget
+of N tokens, filled in this order:
+
+1. **Every running sequence that is decoding gets its 1 token.** Decodes never sit out.
+   Block growth and preemption are exactly M4's `_schedule_decode`. A sequence part-way
+   through its prompt already owns all its blocks, so growth is a no-op for it.
+2. **Sequences part-way through their prompt get their next chunk**, oldest first,
+   `min(remaining, budget)` tokens each.
+3. **New requests are admitted** FCFS with whatever budget is left, possibly only a
+   partial chunk of their prompt.
+
+`ScheduledStep.num_feed[i]` says how many tokens sequence *i* feeds, which is
+`all_tokens[num_cached : num_cached + num_feed[i]]`. No new state was needed:
+the M4 invariant "`num_cached` = tokens whose K/V are in the cache" already describes a
+half-prefilled prompt. The paged attention metadata already took per-row context length
+and new-token count, so a chunk starting at token 40 of a block that holds tokens 32–47
+needs nothing special. The engine samples only for sequences whose prompt is now complete,
+since a mid-prompt row's logits are meaningless.
+
+**Decisions (simplest correct option, noted per the plan):**
+
+- **Blocks for the whole prompt are allocated at admission**, not per chunk. Memory
+  accounting, the watermark and preemption are unchanged from M4. The cost is that a
+  long prompt reserves its blocks a few steps before it fills them.
+- **A mixed step runs as two forward passes**, one for the decodes (T=1) and one for the
+  chunks (right-padded). Our batches are padded rectangles, so one pass with 64 decode
+  rows next to a 512-token chunk would compute 64×512 positions. The proper fix is a
+  packed varlen layout: all tokens in one row with a block-diagonal mask, or a varlen
+  attention kernel. That is future work, and it is why the GPU path would want
+  FlashInfer or a Triton kernel.
+- **No admission in a step that preempted.** Otherwise the sequence just evicted could be
+  re-admitted into the space it freed, which is wasteful but not wrong.
+- **Prefix-cache inserts happen for every prefill row** (`cache_computed`), so a long
+  prompt's first chunks become shareable before its last chunk runs.
+- **Off by default.** It's a latency/throughput trade-off (see RESULTS.md M8), not a
+  free win.
+
+**Tests.**
+
+- A scheduler unit test pins the step composition: decodes first, chunk sizes follow the
+  budget, nothing is sampled mid-prompt, and the rest of the budget goes to a new admission.
+- The randomized fake-model scheduler and radix-cache ref-count tests are parametrized
+  with chunking on.
+- The M4 end-to-end test (220 requests, random arrivals, preemption, aborts, cache on and
+  off) runs with a 40-token budget. Chunk boundaries then land mid-block, and every output
+  is still token-identical to single-request greedy. Under chunking the pool is halved to
+  24 blocks, because slower admission otherwise never preempts.
+
+**What the measurements said (RESULTS.md M8).** On the M4 the gain was small. On the
+mixed workload TPOT p50 didn't move and TTFT got worse; on the chat workload TPOT p50
+fell 11% and TTFT rose. Offline throughput fell 5%. Two reasons:
+
+- The prompts here are at most 512 tokens and arrive a few per second, so the stalls
+  being removed were short.
+- The two-pass mixed step pays the launch-bound forward overhead twice.
+
+So the feature ships **off by default**, and the default-on version is logged as a
+rejected optimization. The next step this points to is a single packed forward pass with
+a varlen paged-attention kernel, which removes both the padding and the second pass. That
+is the FlashInfer/Triton stretch option. Retesting on the GPU with longer prompts is the
+other.

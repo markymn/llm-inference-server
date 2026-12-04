@@ -1,6 +1,8 @@
 import random
 from collections import Counter
 
+import pytest
+
 from minillm.kv.block_manager import BlockManager
 from minillm.kv.radix_cache import RadixCache
 from minillm.scheduler import Scheduler, SchedulerConfig
@@ -111,11 +113,15 @@ def check_refcounts(sched: Scheduler) -> None:
         assert sched.blocks.ref_counts[b] == expected.get(b, 0), f"block {b}"
 
 
-def test_randomized_scheduler_with_cache_has_exact_refcounts():
+@pytest.mark.parametrize("chunked", [False, True])
+def test_randomized_scheduler_with_cache_has_exact_refcounts(chunked):
     rng = random.Random(1)
     bm = BlockManager(40, BS)
     cache = RadixCache(bm)
-    sched = Scheduler(bm, SchedulerConfig(max_num_seqs=12, max_prefill_tokens=64), cache)
+    cfg = SchedulerConfig(
+        max_num_seqs=12, max_prefill_tokens=64, chunked_prefill=chunked, max_num_batched_tokens=18
+    )
+    sched = Scheduler(bm, cfg, cache)
     prefixes = [[rng.randrange(5) for _ in range(rng.randint(0, 20))] for _ in range(6)]
     pending = [
         Sequence(
@@ -132,11 +138,13 @@ def test_randomized_scheduler_with_cache_has_exact_refcounts():
             sched.finish(rng.choice(sched.running), "abort")
         step, _ = sched.schedule()
         if step:
-            for s in step.seqs:
-                s.num_cached = s.num_tokens
+            for s, n in zip(step.seqs, step.num_feed, strict=True):
+                s.num_cached += n
             if step.is_prefill:
                 sched.cache_computed(step.seqs)
             for s in step.seqs:
+                if s.num_cached < s.num_tokens:
+                    continue  # mid-prompt (chunked): nothing sampled yet
                 s.output_ids.append(rng.randrange(5))
                 if len(s.output_ids) >= s.params.max_tokens:
                     sched.finish(s, "length")

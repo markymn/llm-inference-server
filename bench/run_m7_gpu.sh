@@ -24,3 +24,9 @@ for RATE in 0 8; do
   $PY bench/run_bench.py --workload chat --num-requests $N --rate $RATE --runs $RUNS --kv-cache-gb $KV_GB --max-num-seqs 128 --out "$OUT"
   $PY bench/run_bench.py --workload chat --num-requests $N --rate $RATE --runs $RUNS --kv-cache-gb $KV_GB --max-num-seqs 128 --prefix-cache --out "$OUT"
 done
+
+# M8: chunked prefill vs. off, back to back, at the highest Poisson rate of each workload.
+for BUDGET in 0 512 2048; do
+  $PY bench/run_bench.py --workload mixed --num-requests $N --rate 8 --runs $RUNS --kv-cache-gb $KV_GB --max-num-seqs 128 --chunked-prefill $BUDGET --out "$OUT"
+  $PY bench/run_bench.py --workload chat --num-requests $N --rate 8 --runs $RUNS --kv-cache-gb $KV_GB --max-num-seqs 128 --prefix-cache --chunked-prefill $BUDGET --out "$OUT"
+done

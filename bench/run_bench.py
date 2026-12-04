@@ -94,6 +94,13 @@ def main() -> None:
     ap.add_argument("--kv-cache-gb", type=float, default=2.0)
     ap.add_argument("--max-num-seqs", type=int, default=64)
     ap.add_argument("--max-prefill-tokens", type=int, default=4096)
+    ap.add_argument(
+        "--chunked-prefill",
+        type=int,
+        default=0,
+        metavar="TOKENS",
+        help="M8: per-step token budget for chunked prefill; 0 = off",
+    )
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path)
@@ -108,7 +115,10 @@ def main() -> None:
         args.dtype,
         kv_cache_gb=args.kv_cache_gb,
         sched_cfg=SchedulerConfig(
-            max_num_seqs=args.max_num_seqs, max_prefill_tokens=args.max_prefill_tokens
+            max_num_seqs=args.max_num_seqs,
+            max_prefill_tokens=args.max_prefill_tokens,
+            chunked_prefill=args.chunked_prefill > 0,
+            max_num_batched_tokens=args.chunked_prefill or 512,
         ),
         enable_prefix_cache=args.prefix_cache,
     )
@@ -140,7 +150,9 @@ def main() -> None:
     else:
         peak = None
     result = {
-        "engine": "minillm" + ("+prefix-cache" if args.prefix_cache else ""),
+        "engine": "minillm"
+        + ("+prefix-cache" if args.prefix_cache else "")
+        + (f"+chunked-{args.chunked_prefill}" if args.chunked_prefill else ""),
         "env": env_info(device),
         "settings": {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()},
         "num_kv_blocks": engine.blocks.num_blocks,

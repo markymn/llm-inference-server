@@ -20,6 +20,7 @@ benchmarked, and small enough to explain end to end.
 | M5 OpenAI-compatible HTTP API | done |
 | M6 Radix-tree prefix cache | done |
 | M7 Benchmarks | dev-machine (Apple M4) numbers done; NVIDIA GPU run pending |
+| M8 (stretch) Chunked prefill | done, behind `--chunked-prefill N`; off by default (small TPOT gain on Apple M4, see RESULTS.md) |
 
 ## Headline results (dev machine: Apple M4, MPS, bf16, 64 requests)
 

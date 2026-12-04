@@ -13,6 +13,11 @@ Called once per engine step. It decides which sequences run in the next forward 
 Strict FCFS: if the head of the queue doesn't fit, nobody behind it is admitted (no
 starvation of long prompts, at some cost in utilization).
 
+Chunked prefill (M8, opt-in): each step has a token budget. Every running sequence that
+is decoding gets its 1 token first, then sequences part-way through their prompt get the
+next chunk, then new requests are admitted with whatever budget is left. Decodes never sit
+out a step, and no step carries more than the budget's worth of prefill.
+
 With a prefix cache (M6): an admitted sequence first reuses the blocks of its longest
 cached prefix and only prefills the rest; finished/aborted/preempted sequences donate
 their full blocks to the cache; allocation evicts unused cached blocks (LRU) when the
@@ -22,7 +27,7 @@ free list runs short.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from minillm.kv.block_manager import BlockManager
 from minillm.kv.radix_cache import RadixCache
@@ -32,7 +37,12 @@ from minillm.sequence import Sequence, Status
 @dataclass
 class ScheduledStep:
     seqs: list[Sequence]
-    is_prefill: bool
+    is_prefill: bool  # any sequence in the step is (part-)prefilling
+    num_feed: list[int] = field(default_factory=list)  # tokens to feed per sequence
+
+    def __post_init__(self) -> None:
+        if not self.num_feed:  # default: everything not yet cached
+            self.num_feed = [s.num_tokens - s.num_cached for s in self.seqs]
 
 
 @dataclass
@@ -40,6 +50,8 @@ class SchedulerConfig:
     max_num_seqs: int = 64  # running sequences at once
     max_prefill_tokens: int = 4096  # tokens per prefill step (bounds activation memory)
     watermark: float = 0.01  # fraction of blocks kept free at admission
+    chunked_prefill: bool = False  # M8: mix decodes and prompt chunks under a token budget
+    max_num_batched_tokens: int = 512  # the per-step token budget when chunked_prefill
 
 
 class Scheduler:
@@ -68,7 +80,9 @@ class Scheduler:
     def schedule(self) -> tuple[ScheduledStep | None, list[Sequence]]:
         """Return (step to run or None, sequences that finished without running)."""
         rejected = self._reject_impossible()
-        admitted = self._admit()
+        if self.cfg.chunked_prefill:
+            return self._schedule_chunked(), rejected
+        admitted = [s for s, _ in self._admit(self.cfg.max_prefill_tokens, chunked=False)]
         if admitted:
             return ScheduledStep(admitted, is_prefill=True), rejected
         if self.running:
@@ -101,15 +115,44 @@ class Scheduler:
     def prefix_hit_rate(self) -> float:
         return self.prefix_hit_tokens / max(1, self.prefix_query_tokens)
 
-    def _admit(self) -> list[Sequence]:
-        admitted: list[Sequence] = []
-        budget = self.cfg.max_prefill_tokens
+    def _schedule_chunked(self) -> ScheduledStep | None:
+        preemptions = self.num_preemptions
+        # Grow blocks for decodes (part-prefilled sequences already own all of theirs, so
+        # this is a no-op for them), preempting from the back if the pool is short.
+        running = self._schedule_decode() if self.running else []
+        budget = self.cfg.max_num_batched_tokens
+        seqs, feed = [], []
+        for s in running:  # decodes first: they never wait
+            if s.num_tokens - s.num_cached == 1:
+                seqs.append(s)
+                feed.append(1)
+                budget -= 1
+        for s in running:  # then continue part-way prompts, oldest first
+            left = s.num_tokens - s.num_cached
+            if left > 1 and budget > 0:
+                seqs.append(s)
+                feed.append(min(left, budget))
+                budget -= feed[-1]
+        if self.num_preemptions == preemptions:  # don't readmit what we just evicted
+            for s, n in self._admit(budget, chunked=True):
+                seqs.append(s)
+                feed.append(n)
+        if not seqs:
+            return None
+        is_prefill = any(s.num_tokens - s.num_cached > 1 for s in seqs)
+        return ScheduledStep(seqs, is_prefill, feed)
+
+    def _admit(self, budget: int, chunked: bool) -> list[tuple[Sequence, int]]:
+        """Admit waiting sequences FCFS; return (sequence, tokens to feed this step)."""
+        admitted: list[tuple[Sequence, int]] = []
         while self.waiting and len(self.running) < self.cfg.max_num_seqs:
+            if chunked and budget <= 0:
+                break
             seq = self.waiting[0]
             self._match_prefix(seq)
             n_new = seq.num_tokens - seq.num_cached
             extra = self.blocks.extra_blocks_needed(seq.block_table, seq.num_tokens)
-            if (admitted and n_new > budget) or not self._ensure_free(
+            if (not chunked and admitted and n_new > budget) or not self._ensure_free(
                 extra + self._watermark_blocks
             ):
                 # (a single over-budget prompt still runs alone) Undo the match; the
@@ -124,8 +167,9 @@ class Scheduler:
             self.blocks.grow(seq.block_table, seq.num_tokens)
             seq.status = Status.RUNNING
             self.running.append(seq)
-            admitted.append(seq)
-            budget -= n_new
+            n_feed = min(n_new, budget) if chunked else n_new
+            admitted.append((seq, n_feed))
+            budget -= n_feed
         return admitted
 
     def _schedule_decode(self) -> list[Sequence]:

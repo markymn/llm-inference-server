@@ -17,14 +17,33 @@ class ModelRunner:
         self.device = next(model.parameters()).device
 
     @torch.inference_mode()
-    def run(self, seqs: list[Sequence]) -> torch.Tensor:
-        """Feed each sequence's uncached tokens; return next-token logits [B, V] (fp32).
+    def run(self, seqs: list[Sequence], num_feed: list[int] | None = None) -> torch.Tensor:
+        """Feed each sequence its next num_feed uncached tokens (default: all of them);
+        return the logits after each one's last fed token [B, V] (fp32).
 
         Block tables must already cover every token being fed (the scheduler did that).
         Advances each sequence's num_cached.
+
+        A step that mixes decodes (1 token) with prompt chunks runs as two forward passes:
+        the batch is right-padded to its longest row, so packing 64 one-token rows next to
+        a 512-token chunk would compute 64x512 positions.
         """
-        feeds = [s.uncached_tokens for s in seqs]
-        num_new = [len(f) for f in feeds]
+        if num_feed is None:
+            num_feed = [s.num_tokens - s.num_cached for s in seqs]
+        dec = [i for i, n in enumerate(num_feed) if n == 1]
+        rest = [i for i, n in enumerate(num_feed) if n != 1]
+        if not dec or not rest:
+            return self._forward(seqs, num_feed)
+        out = torch.empty((len(seqs), self.model.cfg.vocab_size), device=self.device)
+        for idx in (dec, rest):
+            out[idx] = self._forward([seqs[i] for i in idx], [num_feed[i] for i in idx])
+        return out
+
+    def _forward(self, seqs: list[Sequence], num_new: list[int]) -> torch.Tensor:
+        feeds = [
+            s.all_tokens[s.num_cached : s.num_cached + n]
+            for s, n in zip(seqs, num_new, strict=True)
+        ]
         t = max(num_new)
         ids = torch.zeros((len(seqs), t), dtype=torch.long)
         pos = torch.zeros((len(seqs), t), dtype=torch.long)

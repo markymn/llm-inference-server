@@ -202,6 +202,13 @@ def main() -> None:
     ap.add_argument("--kv-cache-gb", type=float, default=2.0)
     ap.add_argument("--max-num-seqs", type=int, default=64)
     ap.add_argument("--prefix-cache", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument(
+        "--chunked-prefill",
+        type=int,
+        default=0,
+        metavar="TOKENS",
+        help="per-step token budget for chunked prefill (M8); 0 = off",
+    )
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     args = ap.parse_args()
@@ -211,7 +218,11 @@ def main() -> None:
         pick_device(args.device),
         args.dtype,
         kv_cache_gb=args.kv_cache_gb,
-        sched_cfg=SchedulerConfig(max_num_seqs=args.max_num_seqs),
+        sched_cfg=SchedulerConfig(
+            max_num_seqs=args.max_num_seqs,
+            chunked_prefill=args.chunked_prefill > 0,
+            max_num_batched_tokens=args.chunked_prefill or 512,
+        ),
         enable_prefix_cache=args.prefix_cache,
     )
     logging.basicConfig(level=logging.INFO)

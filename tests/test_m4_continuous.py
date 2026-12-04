@@ -15,8 +15,12 @@ pytestmark = pytest.mark.model
 N_REQUESTS = 220
 
 
-@pytest.mark.parametrize("prefix_cache", [False, True])
-def test_randomized_continuous_batching_matches_single(our_model, test_prompts, prefix_cache):
+@pytest.mark.parametrize(
+    "prefix_cache,chunked", [(False, False), (True, False), (False, True), (True, True)]
+)
+def test_randomized_continuous_batching_matches_single(
+    our_model, test_prompts, prefix_cache, chunked
+):
     rng = random.Random(0)
     reqs = []
     for i in range(N_REQUESTS):
@@ -27,11 +31,19 @@ def test_randomized_continuous_batching_matches_single(our_model, test_prompts, 
         reqs.append((prompt, rng.randint(1, 20)))
 
     # 48 blocks x 16 = 768 token slots, far less than the offered load: forces preemption.
+    # Chunked prefill admits more slowly (40 prompt tokens a step), so it gets fewer.
     engine = Engine(
         our_model,
-        num_blocks=48,
+        num_blocks=24 if chunked else 48,
         block_size=16,
-        sched_cfg=SchedulerConfig(max_num_seqs=24, max_prefill_tokens=512),
+        # M8: a 40-token budget splits most prompts across steps, at chunk boundaries
+        # that don't line up with KV blocks.
+        sched_cfg=SchedulerConfig(
+            max_num_seqs=24,
+            max_prefill_tokens=512,
+            chunked_prefill=chunked,
+            max_num_batched_tokens=40,
+        ),
         enable_prefix_cache=prefix_cache,  # M6: also covers preempted seqs resuming from cache
     )
     pending = list(reversed(reqs))
