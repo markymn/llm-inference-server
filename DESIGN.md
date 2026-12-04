@@ -112,3 +112,38 @@ raw text, chat-templated text, and random token sequences of length 1, 5, 16, 17
 because the plan forbids HF forward code and the engine needs to own the KV layout. Fused
 QKV projection is a small speedup that would make weight loading less obvious, so it was
 deferred.
+
+## M2: Static batching
+
+**What was built.** `greedy_generate_batch()` in `generate.py` runs several prompts as
+one `[B, T]` batch on the contiguous cache.
+
+**How padding works.**
+
+- Prompts are **left-padded** to the longest prompt in the batch. Every row's last prompt
+  token then sits in the same column, so a single `hidden[:, -1]` gives each row's
+  next-token logits, and decode steps append one column to all rows together.
+- `cache.valid[b, s]` records which slots hold real tokens. The attention mask is
+  `causal & valid`: no query may attend to a padding key.
+- RoPE positions are counted per row as `cumsum(valid) - 1`, so each row's first real
+  token is at position 0, exactly as it would be if that prompt ran alone. Without this,
+  padded rows would get shifted rotary angles and different outputs.
+- *Padding queries attend to themselves.* A padding query that may see no key at all
+  gives softmax over all −inf, which is NaN. That NaN would be written into the pad
+  slot's K/V, and `0 × NaN = NaN` would then leak into real tokens' attention output even
+  though those slots are masked. The mask therefore always includes the diagonal; the pad
+  rows' outputs are discarded.
+- Rows that hit EOS keep being computed until the whole batch is done; their extra
+  tokens are dropped. This wasted work is what continuous batching removes in M4.
+
+**Correctness, in `tests/test_m2_static_batch.py`.** All 24 test prompts were run in one
+batch of 24 and again in batches of 5. The greedy outputs are token-identical to
+single-request outputs, which M1 showed are identical to HF.
+
+To check that the test is not vacuous, the padding mask was temporarily removed
+(`causal & valid` → `causal`). The batch-of-24 test then fails.
+
+**Alternatives considered.** Right padding keeps positions trivial but puts each row's
+last token in a different column and leaves gaps between prompt and generated tokens.
+Packing variable-length sequences without padding is what M3 and M4 do: a flattened
+token batch with per-sequence block tables.
