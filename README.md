@@ -17,7 +17,7 @@ benchmarked, and small enough to explain end to end.
 | M2 Static batching | done |
 | M3 Paged KV cache | done |
 | M4 Continuous batching scheduler | done |
-| M5 OpenAI-compatible HTTP API | in progress |
+| M5 OpenAI-compatible HTTP API | done |
 | M6 Radix-tree prefix cache | |
 | M7 Benchmarks | |
 
@@ -27,6 +27,23 @@ benchmarked, and small enough to explain end to end.
 uv venv --python 3.11
 uv pip install -e ".[ref,server,dev]"
 pytest -q                       # tests marked `model` download Qwen2.5-0.5B (~1 GB)
+```
+
+## Run the server
+
+```
+python -m minillm.server.api --device auto --dtype bfloat16 --kv-cache-gb 2 --port 8000
+```
+
+Any OpenAI client then works against it:
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="unused")
+for chunk in client.chat.completions.create(
+    model="qwen", messages=[{"role": "user", "content": "Hi!"}], stream=True
+):
+    print(chunk.choices[0].delta.content or "", end="")
 ```
 
 Hugging Face `transformers` is used only to load the tokenizer and as the

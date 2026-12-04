@@ -365,3 +365,83 @@ assertion covers it.
   token budget. It gives better TPOT but needs chunked prefill and mixed batches in one
   forward pass, which is more code. That's deferred to M8.
 - *Priority or shortest-job-first* policies were ruled out: the plan says FCFS.
+
+## M5: OpenAI-compatible HTTP API
+
+**What was built.**
+
+- `server/api.py`: FastAPI routes for `/v1/completions` and `/v1/chat/completions`
+  (both with SSE streaming), plus `/v1/models` and `/health`.
+- `server/async_engine.py`: connects the async request handlers to the blocking engine
+  loop.
+- `server/detokenizer.py`: incremental detokenization with stop strings.
+
+**Threading model.** A forward pass is blocking GPU and CPU work, so the engine runs on
+**one dedicated thread** and the asyncio event loop stays responsive.
+
+```
+handler ── inbox (queue.Queue: add/abort) ──► engine thread: drain inbox → step() → route tokens
+handler ◄── per-request asyncio.Queue  ◄── loop.call_soon_threadsafe(put_nowait, event)
+```
+
+- The engine thread drains the inbox between steps, so a new HTTP request joins the
+  running batch at the next iteration.
+- When there's no work, the thread blocks on the inbox instead of spinning.
+- Only the engine thread touches the engine, so there are no locks around scheduler
+  state.
+- `AsyncEngine.generate()` is an async generator. If its consumer stops early, its
+  `finally` sends an abort. That happens on client disconnect, on a stop-string hit, and
+  on server shutdown. The sequence's KV blocks are then freed on the next engine
+  iteration.
+
+**Incremental detokenization.** Each new token's text is computed by decoding all of the
+output ids and diffing against what was already sent. That's O(n²) in output length but
+simple and correct for byte-level BPE. Two kinds of text are held back:
+
+- **Incomplete UTF-8.** A multi-byte character can be split across tokens, and the
+  partial decode ends in U+FFFD.
+- **Possible stop-string prefixes.** With `stop=["\nUser:"]` and text ending in `"\nUs"`,
+  we can't yet know whether those characters are output or the start of a stop. The
+  longest suffix that is a proper prefix of any stop string waits until it either
+  completes the stop (then it's cut and the request aborted) or diverges (then it's
+  released).
+
+As a result, streamed output always concatenates to exactly the non-streamed output, and
+both tests and the stop-string test check this.
+
+**API decisions.**
+
+- **Defaults follow OpenAI:** `temperature=1.0`, and `max_tokens=16` for completions.
+  Chat defaults to the remaining context length.
+- **Extensions vLLM also accepts:** `top_k` and `ignore_eos`.
+- `n > 1` returns 400. Parameters are validated **before** the response starts, so a bad
+  streaming request gets a proper 400 rather than a broken stream.
+- `usage.completion_tokens` counts the tokens actually generated, not a re-tokenization
+  of the text.
+- `finish_reason` is `"stop"` for EOS or a stop string and `"length"` for `max_tokens`.
+
+**Tests.**
+
+- `tests/test_detokenizer.py` uses a fake byte-level tokenizer. It covers stop strings
+  split across tokens (never leaked), a prefix that turns out not to be a stop (released),
+  the earliest of several stops winning, split UTF-8, and skipped special tokens.
+- `tests/test_m5_server.py` runs the **official `openai` client** against uvicorn:
+  - completions and chat, both stream and non-stream, equal the engine's greedy output
+  - streamed chunks concatenate to the non-streamed text
+  - stop strings work, with and without streaming
+  - 8 concurrent requests are correct and take fewer than 96 engine steps, which proves
+    they were batched
+  - a client disconnect mid-stream frees every KV block
+  - `n=2` is rejected with 400
+
+The real CLI (`python -m minillm.server.api`) was also smoke-tested with `curl` on MPS
+in bf16.
+
+**Alternatives considered.**
+
+- *Run `step()` via `run_in_executor` from an asyncio task.* This works too, but every
+  step pays for executor hand-offs, and the scheduler would be touched from more than one
+  thread.
+- *A separate engine process with ZMQ* (vLLM v1, SGLang). This isolates the GIL and
+  tokenization from the engine, but it's more code. With one engine thread, the GIL cost
+  is mostly the Python scheduling between kernels, which M7 will make visible.
