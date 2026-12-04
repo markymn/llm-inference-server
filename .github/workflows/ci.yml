@@ -7,7 +7,7 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60  # CPU fp32 model tests take ~35 min
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
