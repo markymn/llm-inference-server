@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from env_info import env_info  # noqa: E402
 from metrics import RequestTiming, summarize  # noqa: E402
-from workloads import BenchRequest, mixed_workload  # noqa: E402
+from workloads import BenchRequest, make_workload, mixed_workload  # noqa: E402
 
 from minillm.config import DEFAULT_MODEL, DTYPES, pick_device, resolve_model_dir  # noqa: E402
 
@@ -113,9 +113,9 @@ def main() -> None:
     ap.add_argument("--dtype", default="bfloat16", choices=list(DTYPES))
     ap.add_argument("--mode", default="sequential", choices=["sequential", "static"])
     ap.add_argument("--batch-size", type=int, default=8)
+    ap.add_argument("--workload", default="mixed", choices=["mixed", "chat"])
     ap.add_argument("--num-requests", type=int, default=32)
-    ap.add_argument("--prompt-len", type=int, nargs=2, default=[32, 512])
-    ap.add_argument("--output-len", type=int, nargs=2, default=[16, 256])
+    ap.add_argument("--rate", type=float, default=0.0, help="req/s (Poisson); 0 = all at t=0")
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, help="append a JSON line with the results here")
@@ -129,9 +129,7 @@ def main() -> None:
     model.eval()
     bs = 1 if args.mode == "sequential" else args.batch_size
 
-    reqs = mixed_workload(
-        tok, args.num_requests, tuple(args.prompt_len), tuple(args.output_len), seed=args.seed
-    )
+    reqs = make_workload(args.workload, tok, args.num_requests, args.rate, args.seed)
     # Warmup: one short batch, not timed.
     warm = mixed_workload(tok, bs, (32, 64), (8, 8), seed=12345)
     run_batch(model, warm, pad_id, device)

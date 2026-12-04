@@ -123,3 +123,52 @@ def mixed_workload(
         )
         for _ in range(n)
     ]
+
+
+def chat_workload(
+    tok: Tokenizer,
+    n_conversations: int,
+    turns: int = 4,
+    system_len: int = 512,
+    user_len: tuple[int, int] = (16, 64),
+    reply_len: int = 64,
+    output_len: tuple[int, int] = (32, 128),
+    seed: int = 0,
+) -> list[BenchRequest]:
+    """Workload (b): multi-turn chats that all share one long system prompt.
+
+    Turn k's prompt = system + (user, assistant) * (k-1) + user. The assistant history is
+    synthetic (fixed random text of reply_len tokens), so turn k+1 shares turn k's whole
+    *prompt* as a prefix (not its generated output). Requests are ordered turn by turn
+    (all first turns, then all second turns, ...) so a turn arrives after earlier ones.
+    """
+    rng = random.Random(seed)
+    system = _prompt_of_len(tok, system_len, rng)
+    histories = [list(system) for _ in range(n_conversations)]
+    reqs: list[BenchRequest] = []
+    for _ in range(turns):
+        for h in histories:
+            h += _prompt_of_len(tok, rng.randint(*user_len), rng)
+            reqs.append(BenchRequest(prompt_ids=list(h), max_tokens=rng.randint(*output_len)))
+            h += _prompt_of_len(tok, reply_len, rng)
+    return reqs
+
+
+def make_workload(
+    name: str, tok: Tokenizer, num_requests: int, rate: float, seed: int = 0
+) -> list[BenchRequest]:
+    """Build a named workload and stamp Poisson arrival times (rate in req/s; 0 = all at t=0)."""
+    if name == "mixed":
+        reqs = mixed_workload(tok, num_requests, seed=seed)
+    elif name == "chat":
+        turns = 4
+        reqs = chat_workload(tok, max(1, num_requests // turns), turns=turns, seed=seed)
+    else:
+        raise ValueError(f"unknown workload {name!r}")
+    rng = random.Random(seed + 1)
+    t = 0.0
+    for r in reqs:
+        if rate > 0:
+            t += rng.expovariate(rate)
+        r.arrival_s = t
+    return reqs

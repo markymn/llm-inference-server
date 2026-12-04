@@ -89,18 +89,17 @@ class PagedKVBackend:
         self.batch = batch
 
     def attend(self, layer: int, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-        meta, cache = self.batch, self.pool.kv[layer]  # cache: [blocks, 2, KVH, BS, D]
+        meta, cache = self.batch, self.pool.kv[layer]  # cache: [blocks, 2, BS, KVH, D]
         # 1) Scatter the real new tokens' K/V into their slots. k[rows, :, cols] is [N, KVH, D].
-        k_new = k[meta.write_rows, :, meta.write_cols]
-        v_new = v[meta.write_rows, :, meta.write_cols]
-        cache[meta.write_blocks, 0, :, meta.write_offsets] = k_new
-        cache[meta.write_blocks, 1, :, meta.write_offsets] = v_new
+        cache[meta.write_blocks, 0, meta.write_offsets] = k[meta.write_rows, :, meta.write_cols]
+        cache[meta.write_blocks, 1, meta.write_offsets] = v[meta.write_rows, :, meta.write_cols]
 
-        # 2) Gather each sequence's blocks in table order -> contiguous [B, KVH, S, D].
-        gathered = cache[meta.block_tables]  # [B, max_blocks, 2, KVH, BS, D]
-        bsz, nblk, _, kvh, bs, d = gathered.shape
-        keys = gathered[:, :, 0].permute(0, 2, 1, 3, 4).reshape(bsz, kvh, nblk * bs, d)
-        values = gathered[:, :, 1].permute(0, 2, 1, 3, 4).reshape(bsz, kvh, nblk * bs, d)
+        # 2) Gather each sequence's blocks in table order. [B, nblk, BS, KVH, D] is already
+        #    [B, S, KVH, D] in memory, so the view and transpose below copy nothing.
+        bsz, nblk = meta.block_tables.shape
+        _, _, bs, kvh, d = cache.shape
+        keys = cache[:, 0][meta.block_tables].view(bsz, nblk * bs, kvh, d).transpose(1, 2)
+        values = cache[:, 1][meta.block_tables].view(bsz, nblk * bs, kvh, d).transpose(1, 2)
 
         # 3) Ordinary masked attention over the gathered history.
         return gqa_attention(q, keys, values, meta.mask)

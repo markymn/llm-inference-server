@@ -8,7 +8,12 @@ from minillm.config import ModelConfig
 
 
 class PagedKVPool:
-    """kv[layer, block, 0 or 1 (= K or V), kv_head, offset, head_dim]."""
+    """kv[layer, block, 0 or 1 (= K or V), offset, kv_head, head_dim].
+
+    Token-major inside a block (offset before kv_head): gathering a sequence's blocks
+    then yields [B, blocks, block_size, KVH, D], which is a free *view* as
+    [B, tokens, KVH, D]. A head-major layout needs an extra permute+copy (see RESULTS.md).
+    """
 
     def __init__(
         self,
@@ -24,8 +29,8 @@ class PagedKVPool:
             cfg.num_hidden_layers,
             num_blocks,
             2,
-            cfg.num_key_value_heads,
             block_size,
+            cfg.num_key_value_heads,
             cfg.head_dim,
         )
         self.kv = torch.zeros(shape, device=device, dtype=dtype)

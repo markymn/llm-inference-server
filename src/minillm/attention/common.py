@@ -13,9 +13,8 @@ def gqa_attention(
 
     q: [B, H, T, D]; k, v: [B, KVH, S, D]; mask: bool, broadcastable to [B, 1, T, S],
     True = may attend. Each KV head serves H // KVH consecutive query heads.
+
+    enable_gqa lets SDPA broadcast the KV heads instead of materializing H // KVH copies
+    with repeat_interleave (that copy cost more than the attention itself: see RESULTS.md).
     """
-    n_rep = q.shape[1] // k.shape[1]
-    if n_rep > 1:
-        k = k.repeat_interleave(n_rep, dim=1)
-        v = v.repeat_interleave(n_rep, dim=1)
-    return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+    return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=True)
