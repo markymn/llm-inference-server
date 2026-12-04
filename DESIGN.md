@@ -47,3 +47,68 @@ measured the same way):
 - *Peak memory.* On CUDA this is `torch.cuda.max_memory_allocated`. MPS has no
   peak-memory counter, so the script samples `torch.mps.driver_allocated_memory()` after
   every decode step and keeps the maximum.
+
+## M1: Our own Qwen2 forward pass, contiguous KV cache
+
+**What was built.**
+
+- `model/qwen2.py`: the Qwen2 decoder written from scratch. It has RMSNorm, rotary
+  position embeddings (RoPE), grouped-query attention (GQA), and a SwiGLU MLP.
+- `model/loader.py`: loads the safetensors weights.
+- `kv/contiguous.py`: a contiguous KV cache.
+- `generate.py`: a greedy decoding loop for a single request.
+
+**Model math, one decoder layer:**
+
+```
+h = x + o_proj(Attention(RoPE(q_proj(RMSNorm(x))), RoPE(k_proj(.)), v_proj(.)))
+y = h + down_proj(silu(gate_proj(RMSNorm(h))) * up_proj(RMSNorm(h)))
+```
+
+Qwen2.5-0.5B has 24 layers, hidden size 896, 14 query heads, 2 KV heads, and head_dim 64.
+Under GQA each KV head serves 7 query heads, so the KV cache is 7× smaller than with full
+multi-head attention. The q, k and v projections have biases and o_proj does not. The
+input embedding and the LM head share one weight matrix ("tied").
+
+**Key interface: `KVBackend.attend(layer, q, k, v)`.** The model never touches cache
+memory directly. Each attention layer computes q, k and v, applies RoPE, and calls the
+backend. The backend stores the new k and v, gathers everything the queries may see, and
+returns the attention output. In M3 the backend changes from contiguous to paged without
+any change to the model code. `begin_step()` reserves cache slots before each forward
+call, so all 24 layers write to the same positions.
+
+**Contiguous cache layout:** `k, v: [layers, batch, kv_heads, max_len, head_dim]`. Each
+sequence reserves `max_len` slots up front. That waste is what paging removes.
+
+**Decisions.**
+
+- *Module names match the checkpoint* (`model.layers.N.self_attn.q_proj`, ...). Loading
+  is then a plain `load_state_dict`, with no name-mapping table to get wrong.
+- *Meta-device construction.* The model is built on `torch.device("meta")` and given the
+  checkpoint tensors with `load_state_dict(assign=True)`. This skips random
+  initialization of 0.5B parameters and avoids allocating memory twice. One trap: `assign`
+  replaces the embedding's Parameter, which breaks the tie with the LM head. The loader
+  re-ties them.
+- *RoPE frequencies stay in fp32* even when the weights are bf16. The frequencies are
+  derived rather than stored, so they're rebuilt after the dtype cast. RMSNorm also
+  computes in fp32 and casts back, as the reference does.
+- *Logits are computed only where needed.* `forward()` returns hidden states and
+  `logits()` projects them. During prefill we project only the last position, which
+  avoids a `[T, 151936]` matmul per prompt.
+- *Attention uses `F.scaled_dot_product_attention` with an explicit boolean mask*, and
+  KV heads are expanded with `repeat_interleave`. This is clear and runs on CPU, MPS and
+  CUDA. A fused kernel is deferred to M8.
+
+**Correctness, in `tests/test_m1_forward.py`, CPU fp32, 24 prompts.** The prompts mix
+raw text, chat-templated text, and random token sequences of length 1, 5, 16, 17, 33 and
+100.
+
+- Prefill logits match HF with max abs diff < 1e-3. The observed value is **0.0**: both
+  implementations run the same fp32 ops in the same order on CPU.
+- 32-token greedy generations are token-identical to HF `generate` for all 24 prompts.
+  Both sides stop on the same EOS set, `(151645, 151643)`.
+
+**Alternatives considered.** Subclassing or monkey-patching HF modules was ruled out
+because the plan forbids HF forward code and the engine needs to own the KV layout. Fused
+QKV projection is a small speedup that would make weight loading less obvious, so it was
+deferred.

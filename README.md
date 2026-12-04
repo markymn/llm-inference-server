@@ -13,8 +13,8 @@ benchmarked, and small enough to explain end to end.
 | Milestone | State |
 |---|---|
 | M0 Setup + HF baseline | done |
-| M1 Own Qwen2 forward pass, contiguous KV cache | in progress |
-| M2 Static batching | |
+| M1 Own Qwen2 forward pass, contiguous KV cache | done |
+| M2 Static batching | in progress |
 | M3 Paged KV cache | |
 | M4 Continuous batching scheduler | |
 | M5 OpenAI-compatible HTTP API | |

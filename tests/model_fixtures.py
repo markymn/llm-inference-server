@@ -59,7 +59,8 @@ def test_prompts(tokenizer) -> list[list[int]]:
     prompts = [tokenizer.encode(p) for p in NATURAL_PROMPTS]
     for p in NATURAL_PROMPTS[:6]:
         msgs = [{"role": "user", "content": p}]
-        prompts.append(tokenizer.apply_chat_template(msgs, add_generation_prompt=True))
+        text = tokenizer.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False)
+        prompts.append(tokenizer.encode(text))
     rng = random.Random(0)
     for n in (1, 5, 16, 17, 33, 100):  # include block-size multiples and off-by-ones
         prompts.append([rng.randrange(1000, 100000) for _ in range(n)])
