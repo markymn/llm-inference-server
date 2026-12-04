@@ -60,7 +60,13 @@ def create_app(engine: AsyncEngine, tokenizer: Any, model_name: str = DEFAULT_MO
         yield
         engine.shutdown()
 
-    app = FastAPI(title="minillm", lifespan=lifespan)
+    # FastAPI's built-in OpenTelemetry hooks are unused here, and FastAPI 0.165 +
+    # opentelemetry-api 1.46 crash in them on every request (seen in CI), so turn them off.
+    app = FastAPI(
+        title="minillm",
+        lifespan=lifespan,
+        telemetry={"tracing": False, "metrics": False, "logs": False},
+    )
 
     def to_params(req: _CommonParams, prompt_len: int, default_max: int) -> SamplingParams:
         if req.n != 1:
