@@ -147,3 +147,102 @@ To check that the test is not vacuous, the padding mask was temporarily removed
 last token in a different column and leaves gaps between prompt and generated tokens.
 Packing variable-length sequences without padding is what M3 and M4 do: a flattened
 token batch with per-sequence block tables.
+
+## M3: Paged KV cache
+
+**Why KV memory is the bottleneck.** Every token a sequence has seen keeps a K and a V
+vector in every layer:
+
+`bytes per token = layers × 2 × kv_heads × head_dim × dtype_bytes`
+
+For Qwen2.5-0.5B in bf16 that is 24 × 2 × 2 × 64 × 2 = **12 KiB per token**. Weights are
+fixed at about 1 GB, but KV memory grows with batch size × sequence length, and so it
+caps how many sequences can be decoded together. Batch size is what makes decoding
+efficient (see M0).
+
+The contiguous cache from M1 and M2 wastes this memory in two ways:
+
+- **Reservation:** each sequence reserves `max_prompt + max_new` slots up front, even if
+  it stops after 3 tokens.
+- **External fragmentation:** finished sequences leave holes of various sizes, and a new
+  sequence needs one contiguous run.
+
+**Paging fixes both,** as virtual memory does in an OS:
+
+- The pool is cut into fixed-size blocks of 16 token slots.
+- Each sequence has a **block table** listing its blocks in logical order. Token `i`
+  lives in block `table[i // 16]` at offset `i % 16`.
+- Blocks are allocated only when a sequence crosses a block boundary, so the only waste
+  is the unfilled tail of each sequence's last block: fewer than 16 slots per sequence.
+- Any free block can serve any sequence, so there is no external fragmentation.
+
+**Data structures.**
+
+- `BlockManager` (`kv/block_manager.py`) is pure Python with no tensors, so it's
+  unit-testable on its own. It holds a free list (`deque`), a ref count per block (for
+  M6 prefix sharing), and block-table helpers:
+  - `grow(table, n)` is all-or-nothing: it never leaves a half-grown table when the pool
+    runs out.
+  - `free_table(table)` releases a sequence's blocks.
+- `PagedKVPool` (`kv/paged_cache.py`) is one preallocated tensor,
+  `kv[layer, block, K|V, kv_head, offset, head_dim]`. It's allocated once at startup, so
+  the engine never calls the allocator during serving.
+- `PagedBatch` + `PagedKVBackend` (`attention/paged.py`) do the paged attention.
+  `PagedBatch` is built once per step and reused by all 24 layers. It holds the block
+  tables, the slot `(block, offset)` that each new token is written to, the attention
+  mask, and each row's last-token column. `attend()` works in three steps:
+  1. Scatter the new K/V into their slots.
+  2. Gather each sequence's blocks in table order into a contiguous `[B, kv_heads, S, D]`.
+  3. Run ordinary masked SDPA.
+
+**The forward-pass layout** is `[B, T]` with right padding. `T` is the largest number of
+new tokens any sequence brings this step: the prompt length during prefill, 1 during
+decode. Unlike M2, padding is never written to the cache, because only the `N` real
+tokens are scattered. Positions are explicit per sequence.
+
+**Finished sequences leave immediately.** `paged_generate_batch` drops a sequence from
+the batch as soon as it stops and frees its blocks. That's impossible with M2's
+lockstep `[B, max_len]` slab, and it's the first step toward continuous batching.
+
+**Results, from `tests/test_m3_paged.py`.** All 24 prompts, 24 new tokens each. Blocks are
+handed out in **shuffled** order, so every sequence's blocks are scattered across the pool.
+
+- Outputs are token-identical to HF at block sizes 16, 5 and 1.
+- The pool is fully free at the end (no leaks).
+
+Peak memory, as printed by the test:
+
+| block size | peak blocks | tokens stored | slot utilization | slots reserved by M2's contiguous cache |
+|---|---|---|---|---|
+| 16 | 68 | 928 | 85.3% | 2976 |
+| 5 | 194 | 928 | 95.7% | 2976 |
+| 1 | 928 | 928 | 100% | 2976 |
+
+**Choosing the block size.** Smaller blocks waste fewer slots but make block tables
+longer and the gather more fine-grained. With 16 tokens a block is
+2 × 2 × 16 × 64 × 2 B = 8 KiB per layer in bf16, and waste is below 15% on this
+short-prompt test. It shrinks as sequences grow, because the waste is bounded per
+sequence, not per token. 16 is also vLLM's default.
+
+**Unit tests, in `tests/test_block_manager.py`:**
+
+- allocate/free round trips and ref-counted sharing
+- double free and incref of a free block are errors
+- `blocks_needed` at 0, 1, 15, 16, 17, 32 and 33 tokens
+- decode appends allocate only at block boundaries
+- running out of blocks is all-or-nothing
+- full pool, then free everything
+- fragmentation: free every other sequence, then fit a 5-block sequence into the five
+  scattered holes
+- a 2,000-operation random alloc/free run that checks no blocks leak
+
+**Known cost (to be measured in M7):** the pure-PyTorch gather copies each sequence's
+whole K/V history in every layer and every step. A paged-attention kernel (FlashInfer,
+Triton, vLLM's CUDA kernel) reads blocks in place. That's the M8 stretch item.
+
+**Alternatives considered.**
+
+- *Per-layer pool tensors* (the plan's wording). One 6-D tensor is equivalent, since
+  each layer indexes `kv[layer]`, and it's a single allocation.
+- *Writing the prompt with a contiguous copy when a block is fresh.* A small
+  optimization that adds a second code path, so it was rejected for clarity.
