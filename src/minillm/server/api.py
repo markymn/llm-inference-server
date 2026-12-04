@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -194,6 +195,7 @@ def main() -> None:
     ap.add_argument("--dtype", default="bfloat16")
     ap.add_argument("--kv-cache-gb", type=float, default=2.0)
     ap.add_argument("--max-num-seqs", type=int, default=64)
+    ap.add_argument("--prefix-cache", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     args = ap.parse_args()
@@ -204,7 +206,9 @@ def main() -> None:
         args.dtype,
         kv_cache_gb=args.kv_cache_gb,
         sched_cfg=SchedulerConfig(max_num_seqs=args.max_num_seqs),
+        enable_prefix_cache=args.prefix_cache,
     )
+    logging.basicConfig(level=logging.INFO)
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_dir(args.model))
     app = create_app(AsyncEngine(engine), tokenizer, args.model)
     uvicorn.run(app, host=args.host, port=args.port)

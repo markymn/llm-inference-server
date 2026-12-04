@@ -19,6 +19,7 @@ import torch
 from minillm.config import DTYPES, resolve_model_dir
 from minillm.kv.block_manager import BlockManager
 from minillm.kv.paged_cache import PagedKVPool
+from minillm.kv.radix_cache import RadixCache
 from minillm.model.loader import load_model
 from minillm.model.qwen2 import Qwen2ForCausalLM
 from minillm.model_runner import ModelRunner
@@ -51,13 +52,15 @@ class Engine:
         num_blocks: int,
         block_size: int = 16,
         sched_cfg: SchedulerConfig | None = None,
+        enable_prefix_cache: bool = False,
     ) -> None:
         self.model = model
         device = next(model.parameters()).device
         dtype = next(model.parameters()).dtype
         self.blocks = BlockManager(num_blocks, block_size)
         self.pool = PagedKVPool(model.cfg, num_blocks, block_size, device, dtype)
-        self.scheduler = Scheduler(self.blocks, sched_cfg)
+        self.cache = RadixCache(self.blocks) if enable_prefix_cache else None
+        self.scheduler = Scheduler(self.blocks, sched_cfg, self.cache)
         self.runner = ModelRunner(model, self.pool)
         self.eos_ids = model.cfg.eos_token_ids
         self.stats = EngineStats()
@@ -73,11 +76,12 @@ class Engine:
         kv_cache_gb: float = 2.0,
         block_size: int = 16,
         sched_cfg: SchedulerConfig | None = None,
+        enable_prefix_cache: bool = False,
     ) -> Engine:
         m = load_model(resolve_model_dir(model), device, DTYPES[dtype])
         per_block = PagedKVPool.bytes_per_block(m.cfg, block_size, DTYPES[dtype])
         num_blocks = int(kv_cache_gb * 2**30 // per_block)
-        return cls(m, num_blocks, block_size, sched_cfg)
+        return cls(m, num_blocks, block_size, sched_cfg, enable_prefix_cache)
 
     # --- requests ----------------------------------------------------------------------
 
@@ -105,6 +109,22 @@ class Engine:
 
     def has_work(self) -> bool:
         return self.scheduler.has_work()
+
+    def stats_line(self) -> str:
+        sch = self.scheduler
+        line = (
+            f"steps={self.stats.steps} running={len(sch.running)} waiting={len(sch.waiting)} "
+            f"blocks_used={self.blocks.num_used}/{self.blocks.num_blocks} "
+            f"preemptions={sch.num_preemptions}"
+        )
+        if self.cache is not None:
+            line += (
+                f" prefix_hit_rate={sch.prefix_hit_rate:.1%} "
+                f"({sch.prefix_hit_tokens}/{sch.prefix_query_tokens} tokens) "
+                f"cached_blocks={self.cache.num_cached_blocks} "
+                f"evicted_blocks={self.cache.num_evicted_blocks}"
+            )
+        return line
 
     # --- the loop ----------------------------------------------------------------------
 

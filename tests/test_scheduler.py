@@ -87,7 +87,7 @@ def test_lone_sequence_outgrowing_pool_finishes_with_length():
         if step:
             fake_run(sched, step)
     # All 8 slots filled; the token sampled from position 8 needs no slot, so it is emitted.
-    assert s.finish_reason == "length" and s.num_cached == 8 and len(s.output_ids) == 5
+    assert s.finish_reason == "length" and s.num_tokens == 9 and len(s.output_ids) == 5
     assert sched.blocks.num_free == 2
 
 

@@ -12,6 +12,11 @@ Called once per engine step. It decides which sequences run in the next forward 
 
 Strict FCFS: if the head of the queue doesn't fit, nobody behind it is admitted (no
 starvation of long prompts, at some cost in utilization).
+
+With a prefix cache (M6): an admitted sequence first reuses the blocks of its longest
+cached prefix and only prefills the rest; finished/aborted/preempted sequences donate
+their full blocks to the cache; allocation evicts unused cached blocks (LRU) when the
+free list runs short.
 """
 
 from __future__ import annotations
@@ -20,6 +25,7 @@ from collections import deque
 from dataclasses import dataclass
 
 from minillm.kv.block_manager import BlockManager
+from minillm.kv.radix_cache import RadixCache
 from minillm.sequence import Sequence, Status
 
 
@@ -37,9 +43,17 @@ class SchedulerConfig:
 
 
 class Scheduler:
-    def __init__(self, blocks: BlockManager, cfg: SchedulerConfig | None = None) -> None:
+    def __init__(
+        self,
+        blocks: BlockManager,
+        cfg: SchedulerConfig | None = None,
+        cache: RadixCache | None = None,
+    ) -> None:
         self.blocks = blocks
+        self.cache = cache
         self.cfg = cfg or SchedulerConfig()
+        self.prefix_query_tokens = 0  # prompt tokens looked up in the prefix cache
+        self.prefix_hit_tokens = 0  # ... of which were found (prefill skipped)
         self.waiting: deque[Sequence] = deque()
         self.running: list[Sequence] = []  # in admission order
         self.num_preemptions = 0
@@ -65,7 +79,7 @@ class Scheduler:
         """Mark finished and release its blocks (called by the engine)."""
         seq.status = Status.FINISHED
         seq.finish_reason = reason
-        self.blocks.free_table(seq.block_table)
+        self._release(seq)
         if seq in self.running:
             self.running.remove(seq)
         elif seq in self.waiting:
@@ -83,17 +97,29 @@ class Scheduler:
             rejected.append(seq)
         return rejected
 
+    @property
+    def prefix_hit_rate(self) -> float:
+        return self.prefix_hit_tokens / max(1, self.prefix_query_tokens)
+
     def _admit(self) -> list[Sequence]:
         admitted: list[Sequence] = []
         budget = self.cfg.max_prefill_tokens
         while self.waiting and len(self.running) < self.cfg.max_num_seqs:
             seq = self.waiting[0]
+            self._match_prefix(seq)
             n_new = seq.num_tokens - seq.num_cached
-            if admitted and n_new > budget:
-                break  # (a single over-budget prompt still runs alone)
             extra = self.blocks.extra_blocks_needed(seq.block_table, seq.num_tokens)
-            if extra > self.blocks.num_free - self._watermark_blocks:
+            if (admitted and n_new > budget) or not self._ensure_free(
+                extra + self._watermark_blocks
+            ):
+                # (a single over-budget prompt still runs alone) Undo the match; the
+                # blocks stay in the cache, and we'll match again next time.
+                self.blocks.free_table(seq.block_table)
+                seq.num_cached = 0
                 break
+            if self.cache is not None:
+                self.prefix_query_tokens += seq.num_tokens
+                self.prefix_hit_tokens += seq.num_cached
             self.waiting.popleft()
             self.blocks.grow(seq.block_table, seq.num_tokens)
             seq.status = Status.RUNNING
@@ -109,7 +135,9 @@ class Scheduler:
         while queue:
             seq = queue.popleft()
             # num_tokens already counts the just-sampled token whose K/V this step writes.
-            while not self.blocks.can_grow(seq.block_table, seq.num_tokens):
+            while not self._ensure_free(
+                self.blocks.extra_blocks_needed(seq.block_table, seq.num_tokens)
+            ):
                 if queue:
                     self._preempt(queue.pop())
                 elif self.blocks.num_used == len(seq.block_table):
@@ -126,11 +154,40 @@ class Scheduler:
         return list(scheduled)  # a copy: finish() mutates self.running while the engine iterates
 
     def _preempt(self, seq: Sequence) -> None:
-        """Recompute-style preemption: drop the KV, requeue at the front."""
-        self.blocks.free_table(seq.block_table)
-        seq.num_cached = 0
+        """Recompute-style preemption: drop the KV, requeue at the front.
+
+        With a prefix cache the full blocks are donated to it first, so if they survive
+        eviction until the sequence resumes, "recompute" turns into a cache hit."""
+        self._release(seq)
         seq.status = Status.PREEMPTED
         seq.num_preemptions += 1
         self.num_preemptions += 1
         self.running.remove(seq)
         self.waiting.appendleft(seq)
+
+    # --- KV ownership --------------------------------------------------------------------
+
+    def _match_prefix(self, seq: Sequence) -> None:
+        """Point a not-yet-allocated sequence's block table at its cached prefix."""
+        if self.cache is None or seq.block_table:
+            return
+        # Leave at least one token to feed: the model must produce next-token logits.
+        blocks = self.cache.match(seq.all_tokens[: seq.num_tokens - 1])
+        for b in blocks:
+            self.blocks.incref(b)  # pin them before any eviction can run
+        seq.block_table = blocks
+        seq.num_cached = len(blocks) * self.blocks.block_size
+
+    def _ensure_free(self, n: int) -> bool:
+        """Make n blocks free, evicting unused cached prefixes if needed."""
+        if self.blocks.num_free < n and self.cache is not None:
+            self.cache.evict(n - self.blocks.num_free)
+        return self.blocks.num_free >= n
+
+    def _release(self, seq: Sequence) -> None:
+        """Give up a sequence's blocks; its full, computed blocks go into the cache."""
+        if self.cache is not None:
+            k = seq.num_cached // self.blocks.block_size
+            self.cache.insert(seq.all_tokens[: k * self.blocks.block_size], seq.block_table[:k])
+        self.blocks.free_table(seq.block_table)
+        seq.num_cached = 0

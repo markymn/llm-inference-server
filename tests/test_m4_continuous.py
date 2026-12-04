@@ -15,7 +15,8 @@ pytestmark = pytest.mark.model
 N_REQUESTS = 220
 
 
-def test_randomized_continuous_batching_matches_single(our_model, test_prompts):
+@pytest.mark.parametrize("prefix_cache", [False, True])
+def test_randomized_continuous_batching_matches_single(our_model, test_prompts, prefix_cache):
     rng = random.Random(0)
     reqs = []
     for i in range(N_REQUESTS):
@@ -31,6 +32,7 @@ def test_randomized_continuous_batching_matches_single(our_model, test_prompts):
         num_blocks=48,
         block_size=16,
         sched_cfg=SchedulerConfig(max_num_seqs=24, max_prefill_tokens=512),
+        enable_prefix_cache=prefix_cache,  # M6: also covers preempted seqs resuming from cache
     )
     pending = list(reversed(reqs))
     seqs = []
@@ -48,6 +50,9 @@ def test_randomized_continuous_batching_matches_single(our_model, test_prompts):
                 aborted.add(victim.request_id)
         engine.step()
 
+    if engine.cache is not None:
+        assert engine.blocks.num_used == engine.cache.num_cached_blocks
+        engine.cache.evict_all()
     assert engine.blocks.num_free == engine.blocks.num_blocks, "KV blocks leaked"
     assert all(c == 0 for c in engine.blocks.ref_counts)
     assert engine.scheduler.num_preemptions > 0, "pool should be small enough to preempt"
@@ -65,5 +70,6 @@ def test_randomized_continuous_batching_matches_single(our_model, test_prompts):
     assert checked >= 200
     print(
         f"\nchecked {checked} requests, {len(aborted)} aborted, "
-        f"{engine.scheduler.num_preemptions} preemptions, stats={engine.stats}"
+        f"{engine.scheduler.num_preemptions} preemptions, {engine.stats_line()}, "
+        f"stats={engine.stats}"
     )

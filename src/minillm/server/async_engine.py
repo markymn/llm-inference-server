@@ -13,6 +13,7 @@ import asyncio
 import logging
 import queue
 import threading
+import time
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -77,7 +78,11 @@ class AsyncEngine:
     # --- engine thread -----------------------------------------------------------------
 
     def _loop(self) -> None:
+        last_log = time.monotonic()
         while not self._stop.is_set():
+            if time.monotonic() - last_log > 10 and self.engine.has_work():
+                log.info("engine: %s", self.engine.stats_line())  # incl. prefix hit rate
+                last_log = time.monotonic()
             # Block for work only when idle; otherwise just drain what's arrived.
             block = not self.engine.has_work()
             try:

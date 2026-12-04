@@ -18,7 +18,7 @@ benchmarked, and small enough to explain end to end.
 | M3 Paged KV cache | done |
 | M4 Continuous batching scheduler | done |
 | M5 OpenAI-compatible HTTP API | done |
-| M6 Radix-tree prefix cache | |
+| M6 Radix-tree prefix cache | done |
 | M7 Benchmarks | |
 
 ## Setup
@@ -39,6 +39,7 @@ Any OpenAI client then works against it:
 
 ```python
 from openai import OpenAI
+
 client = OpenAI(base_url="http://localhost:8000/v1", api_key="unused")
 for chunk in client.chat.completions.create(
     model="qwen", messages=[{"role": "user", "content": "Hi!"}], stream=True

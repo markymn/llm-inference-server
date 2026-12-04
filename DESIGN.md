@@ -445,3 +445,98 @@ in bf16.
 - *A separate engine process with ZMQ* (vLLM v1, SGLang). This isolates the GIL and
   tokenization from the engine, but it's more code. With one engine thread, the GIL cost
   is mostly the Python scheduling between kernels, which M7 will make visible.
+
+## M6: Prefix caching with a radix tree
+
+**The idea.** Many requests share a prefix: the same system prompt, few-shot examples,
+or earlier turns of a chat. The K/V of a token depends only on the tokens before it, so
+two requests with the same first N tokens have identical K/V for those N positions.
+Caching them means the second request prefills only its suffix. That cuts TTFT and frees
+compute for decoding.
+
+**Data structure (`kv/radix_cache.py`).** A radix tree over token IDs whose unit is one
+KV block. Token sequences are cut into **chunks** of `block_size` (16) tokens, and each
+chunk is backed by exactly one block.
+
+- A node holds a *run* of chunks (`key`), their blocks, its children (indexed by their
+  first chunk), and a `last_access` time for LRU.
+- Runs are compressed, and a node is **split** only where two cached sequences diverge.
+  Splits always fall on chunk (block) boundaries.
+- **Only full blocks are cached.** A sequence's partially filled last block is never
+  shared. A sequence that reuses cached blocks starts writing at a block boundary in
+  blocks it owns alone. Shared blocks are therefore read-only and **no copy-on-write**
+  is needed.
+
+**Operations.**
+
+- `match(tokens)`: walk from the root one chunk at a time and return the blocks of the
+  longest cached whole-chunk prefix.
+- `insert(tokens, blocks)`: walk down, splitting a node if the new sequence diverges
+  inside it. Chunks already in the tree keep the tree's block, and the caller's duplicate
+  is simply released. New chunks adopt the caller's blocks.
+- `evict(n)`: repeatedly remove the least-recently-used **leaf** whose blocks have ref
+  count 1 (unused by any sequence). When a parent loses its last child and is itself
+  unused, it becomes a candidate too, so eviction proceeds from the leaves upward.
+
+**Ownership uses the same ref counts as M3.** The tree holds one ref per cached block,
+and each sequence using a block holds another. That gives a single invariant, which the
+randomized scheduler test checks exactly after every step:
+
+> `ref_count[b] = (number of running sequences whose block table contains b) + (1 if b is in the tree)`
+
+A block is free exactly when its count is 0, and evictable exactly when it's a leaf with
+count 1.
+
+**Scheduler integration (`scheduler.py`).**
+
+- **On admission**, `_match_prefix`:
+  - points the new sequence's block table at its cached prefix,
+  - increfs those blocks immediately, so the eviction that follows can't take them,
+  - sets `num_cached` to the matched length.
+
+  The match is capped at `num_tokens − 1` because at least one token must be fed to get
+  next-token logits. Thanks to the M4 `num_cached` invariant, the model runner then
+  prefills just the suffix with no special code. If the sequence doesn't fit after all,
+  the match is undone and the blocks stay in the cache.
+- **On release** (finish, abort, *or preemption*), `_release` inserts the sequence's
+  full computed blocks into the tree, then drops the sequence's refs. A preempted
+  sequence therefore donates its KV to the cache. If those blocks aren't evicted before
+  it resumes, the recompute becomes a cache hit.
+- **On allocation**, `_ensure_free(n)` evicts LRU unused leaves when the free list is
+  short. Cached blocks are effectively free memory that can be reclaimed on demand.
+
+**Hit rate** is `prefix_hit_tokens / prefix_query_tokens`, counted over admitted
+sequences. It's reported by `Engine.stats_line()`, which the server logs every 10 s
+under load, along with cached and evicted block counts.
+
+**Correctness and effect.**
+
+- `tests/test_radix_cache.py` has unit tests covering:
+  - whole-chunk matching, with partial chunks ignored
+  - splitting on divergence, with the shared prefix stored once and duplicates freed
+  - idempotent re-insert of matched blocks
+  - LRU eviction order and the cascade to the parent
+  - pinned blocks never being evicted
+  - the randomized 1,500-request scheduler run with exact ref-count checks
+- `tests/test_m6_prefix_cache.py` uses a ~100-token shared system prompt, 30 single-turn
+  questions (including repeats), and 10 two-turn chats in a pool of only 40 blocks.
+  - Outputs are **identical with the cache on and off**.
+  - With the cache on, the prefix hit rate was **65.0%** (2,224 of 3,420 prompt tokens).
+  - Prefill work dropped from **3,526 to 1,196 tokens**.
+  - 15 blocks were evicted under memory pressure.
+- `tests/test_m4_continuous.py` now also runs its 220-request random-arrival test with
+  the cache on: 44 preemptions and 446 evicted blocks, and every output still equals
+  the single-request result.
+
+**Alternatives considered.**
+
+- *Token-granular tree (SGLang, page size 1).* It catches every shared token, not just
+  whole blocks, but needs either block size 1 or copy-on-write of partial blocks. With
+  16-token blocks we lose at most 15 shareable tokens per request.
+- *Hash-per-block cache (vLLM's automatic prefix caching).* Each full block is keyed by
+  hash(prefix tokens), giving a flat dict instead of a tree. It's simpler to look up, but
+  LRU eviction must still avoid evicting a block whose descendants are cached. The tree
+  makes that leaf-first order natural, and the plan asked for a radix tree.
+- *Evicting partial leaves.* Eviction removes a whole leaf even if fewer blocks are
+  needed. That's slightly over-eager but simpler, and the evicted blocks become free
+  anyway.
