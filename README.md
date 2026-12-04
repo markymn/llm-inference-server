@@ -16,8 +16,8 @@ benchmarked, and small enough to explain end to end.
 | M1 Own Qwen2 forward pass, contiguous KV cache | done |
 | M2 Static batching | done |
 | M3 Paged KV cache | done |
-| M4 Continuous batching scheduler | in progress |
-| M5 OpenAI-compatible HTTP API | |
+| M4 Continuous batching scheduler | done |
+| M5 OpenAI-compatible HTTP API | in progress |
 | M6 Radix-tree prefix cache | |
 | M7 Benchmarks | |
 

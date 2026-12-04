@@ -246,3 +246,122 @@ Triton, vLLM's CUDA kernel) reads blocks in place. That's the M8 stretch item.
   each layer indexes `kv[layer]`, and it's a single allocation.
 - *Writing the prompt with a contiguous copy when a block is fresh.* A small
   optimization that adds a second code path, so it was rejected for clarity.
+
+## M4: Continuous batching scheduler
+
+**Static vs. continuous batching.** A static batch is fixed when it starts, and it runs
+until its *longest* member finishes. Requests that finish early leave idle rows, and new
+arrivals wait for the whole batch. Continuous batching reschedules **every iteration**
+(one forward pass): finished sequences leave right away, freeing their KV blocks, and
+waiting requests join at the next step. Each forward pass reads all the weights once
+regardless of batch size, so decoding is memory-bandwidth-bound and costs about the same
+for 1 or 32 sequences. Keeping the batch full therefore raises throughput almost for
+free.
+
+**Components.**
+
+| File | Role |
+|---|---|
+| `sequence.py` | `Sequence`: prompt, outputs, status (WAITING/RUNNING/PREEMPTED/FINISHED), sampling params, block table, `num_cached` |
+| `scheduler.py` | Picks the next step's sequences; owns admission and preemption |
+| `model_runner.py` | Builds `[B, T]` inputs and the `PagedBatch`, runs the model, returns last-token logits |
+| `sampler.py` | Greedy / temperature / top-k / top-p, per request, seeded `torch.Generator` |
+| `engine.py` | `step()` = schedule → run → sample → append/finish; `add_request`, `abort`, `generate` |
+
+**The `num_cached` invariant.** `all_tokens[:num_cached]` have K/V in the cache, and the
+next forward pass feeds `all_tokens[num_cached:]`. Three cases follow from this one
+rule:
+
+- **Fresh prefill:** `num_cached = 0`, so the whole prompt is fed.
+- **Decode:** only the last sampled token is uncached, so one token is fed.
+- **Resume after preemption:** `num_cached` was reset to 0, so the prompt plus all
+  outputs so far are fed. One forward pass rebuilds the KV and yields the next token.
+
+The model runner doesn't need to know which case it's handling.
+
+**Scheduling policy, run every step:**
+
+1. **Reject impossible requests.** A request that wouldn't fit even in an empty pool is
+   finished with `"length"`. Otherwise it would block the FCFS queue forever.
+2. **Prefill priority.** Requests are admitted in FCFS order while:
+   - their blocks fit with a 1% free-block watermark kept back,
+   - `max_num_seqs` running sequences isn't exceeded, and
+   - the step's prompt tokens stay within `max_prefill_tokens`.
+
+   If any are admitted, the step is prefill-only.
+3. **Otherwise decode** all running sequences by one token.
+
+Strict FCFS: if the head of the queue doesn't fit, nobody behind it is admitted. This
+gives up some packing efficiency but never starves long prompts.
+
+**Preemption by recompute.** During decode a sequence that crosses a block boundary
+needs a new block. If none is free, the scheduler preempts the **most recently
+admitted** running sequence: its blocks are freed, `num_cached` is set to 0, and it goes
+to the **front** of the waiting queue. This repeats until the allocation fits. Newest
+first is cheapest, because it has the least KV to rebuild, and it's fairest to older
+requests.
+
+- *Cost:* the victim's prefill is redone over prompt + generated tokens. That's wasted
+  compute, plus extra latency for the victim.
+- *Alternative:* swapping KV to CPU memory (vLLM supports this) keeps the work but costs
+  PCIe transfers and a second memory pool. Recompute is simpler, and since prefill is
+  compute-efficient it's usually cheap for short sequences.
+- *Watermark:* without it, an admission can take the very last block, and the next
+  decode step immediately preempts the just-admitted sequence (thrashing). The 1%
+  watermark follows vLLM.
+- *Edge case:* if the only running sequence holds the whole pool and still needs a
+  block, it's finished with `"length"`.
+
+**Prefill vs. decode.**
+
+- **Prefill** processes `T` prompt tokens in one pass. Its matmuls are `[T, hidden]` ×
+  weights, so arithmetic intensity grows with `T` and it's **compute-bound**.
+- **Decode** processes one token per sequence. Each step must stream every weight and
+  the sequence's whole KV history from memory to do roughly 2 FLOPs per weight per
+  sequence, so it's **memory-bandwidth-bound**. Batching many sequences reuses each
+  weight read and is the main lever.
+
+Mixing prefill into decode steps (chunked prefill) is an M8 stretch item. With
+prefill-priority steps, a burst of arrivals briefly pauses running decodes, which shows
+up as TPOT spikes. M7 will measure this.
+
+**Correctness, in `tests/test_m4_continuous.py`.** 220 requests:
+
+- One in four uses a natural prompt and may stop on EOS; the rest are random 1–64-token
+  prompts. Each has `max_tokens` between 1 and 20.
+- Requests arrive 0–3 at a time between steps, and about 2% are cancelled at random.
+- The pool is deliberately tiny: 48 blocks × 16 = 768 slots.
+
+Results:
+
+- All **218** non-aborted requests are token-identical to running that request alone,
+  and single-request output equals HF (M1).
+- **44 preemptions** happened, and every preempted request still matched after
+  recompute.
+- The pool peaked at 48/48 blocks and was completely free at the end, with every ref
+  count back to 0.
+- Engine stats: 238 steps (106 prefill, 132 decode), 7,734 prefill tokens (recompute
+  included), 2,027 decode tokens.
+
+**Scheduler unit tests, in `tests/test_scheduler.py`, using a fake model:**
+
+- prefill priority
+- preempting the newest sequence and requeueing it at the front
+- rejecting a too-large request instead of deadlocking
+- a lone sequence outgrowing the pool
+- a 1,500-request randomized run with arrivals, aborts and preemption, checking block
+  ownership invariants after every step
+
+**Bug found and fixed.** `_schedule_decode` stored its result as `self.running` and
+returned the same list object as the step's batch. When the engine finished a sequence,
+`finish()` removed it from `running`, which shrank the list the engine was iterating.
+The real engine crashed on a `zip(strict=True)` length mismatch. The fake-model test had
+been skipping sequences silently. The scheduler now returns a copy, and a regression
+assertion covers it.
+
+**Alternatives considered.**
+
+- *Decode priority* (vLLM v1, SGLang) mixes prefill chunks into decode batches under a
+  token budget. It gives better TPOT but needs chunked prefill and mixed batches in one
+  forward pass, which is more code. That's deferred to M8.
+- *Priority or shortest-job-first* policies were ruled out: the plan says FCFS.
