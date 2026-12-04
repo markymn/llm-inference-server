@@ -19,7 +19,23 @@ benchmarked, and small enough to explain end to end.
 | M4 Continuous batching scheduler | done |
 | M5 OpenAI-compatible HTTP API | done |
 | M6 Radix-tree prefix cache | done |
-| M7 Benchmarks | |
+| M7 Benchmarks | dev-machine (Apple M4) numbers done; NVIDIA GPU run pending |
+
+## Headline results (dev machine: Apple M4, MPS, bf16, 64 requests)
+
+All of these numbers come from `bench/`; methodology and every table are in `RESULTS.md`.
+GPU numbers are pending.
+
+| | HF `generate` (static bs=8) | minillm |
+|---|---|---|
+| Offline throughput, mixed lengths | 159 tok/s | **275 tok/s** (1.7×) |
+| TTFT p50 at 1 req/s (Poisson) | 6,047 ms | **137 ms** |
+| TTFT p50 at 2 req/s (Poisson) | 19,201 ms (saturated) | **193 ms** |
+| TPOT p50 at 2 req/s | **24 ms** | 90 ms (see RESULTS.md: prefill-priority stalls) |
+
+Prefix cache on a multi-turn chat workload with a 512-token shared system prompt, at
+2 req/s: **85% prefix hit rate**, TTFT p50 drops from 496 to 73 ms, and TPOT p50 from
+166 to 32 ms.
 
 ## Setup
 

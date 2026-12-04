@@ -30,6 +30,11 @@ def env_info(device: torch.device) -> dict[str, str]:
         info["chip"] = _cmd(["sysctl", "-n", "machdep.cpu.brand_string"])
         mem = _cmd(["sysctl", "-n", "hw.memsize"])
         info["ram_gb"] = f"{int(mem) / 2**30:.0f}" if mem.isdigit() else "?"
+        # Laptops throttle on battery / in Low Power Mode: record it with every result.
+        batt = _cmd(["pmset", "-g", "batt"])
+        info["power"] = "AC" if "AC Power" in batt else ("battery" if batt else "?")
+        lpm = [ln.split()[-1] for ln in _cmd(["pmset", "-g"]).splitlines() if "lowpowermode" in ln]
+        info["low_power_mode"] = lpm[0] if lpm else "?"
     else:
         info["cpu"] = platform.processor()
     return info

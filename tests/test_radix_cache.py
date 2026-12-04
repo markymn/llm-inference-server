@@ -134,6 +134,9 @@ def test_randomized_scheduler_with_cache_has_exact_refcounts():
         if step:
             for s in step.seqs:
                 s.num_cached = s.num_tokens
+            if step.is_prefill:
+                sched.cache_computed(step.seqs)
+            for s in step.seqs:
                 s.output_ids.append(rng.randrange(5))
                 if len(s.output_ids) >= s.params.max_tokens:
                     sched.finish(s, "length")
@@ -144,3 +147,23 @@ def test_randomized_scheduler_with_cache_has_exact_refcounts():
     assert sched.num_preemptions > 0
     cache.evict_all()
     assert bm.num_free == bm.num_blocks
+
+
+def test_burst_shares_prefix_while_first_requests_still_run():
+    """Regression: prefixes must be shareable right after prefill, not only on finish."""
+    bm = BlockManager(64, BS)
+    cache = RadixCache(bm)
+    sched = Scheduler(bm, SchedulerConfig(max_prefill_tokens=12, watermark=0), cache)
+    shared = list(range(8))  # 2 full blocks
+    seqs = [Sequence(shared + [100 + i], SamplingParams(max_tokens=50)) for i in range(3)]
+    for s in seqs:
+        sched.add(s)
+    step, _ = sched.schedule()  # budget 12 tokens: only the first 9-token prompt fits
+    assert step.is_prefill and step.seqs == [seqs[0]]
+    seqs[0].num_cached = seqs[0].num_tokens
+    sched.cache_computed(step.seqs)
+    step, _ = sched.schedule()  # the others now hit the 8 cached tokens: 1 new token each
+    assert step.is_prefill and step.seqs == seqs[1:]
+    assert all(s.num_cached == 8 for s in seqs[1:]) and seqs[0].status is Status.RUNNING
+    assert seqs[1].block_table[:2] == seqs[0].block_table[:2]
+    check_refcounts(sched)

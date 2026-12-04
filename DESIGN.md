@@ -498,6 +498,10 @@ count 1.
   next-token logits. Thanks to the M4 `num_cached` invariant, the model runner then
   prefills just the suffix with no special code. If the sequence doesn't fit after all,
   the match is undone and the blocks stay in the cache.
+- **Right after prefill**, `cache_computed` inserts the sequence's freshly computed full
+  blocks while it keeps running. The tree takes its own ref and the sequence keeps its
+  own. This was added in M7, after benchmarking showed a 0% hit rate for a burst of
+  requests sharing a system prompt; see the M7 section.
 - **On release** (finish, abort, *or preemption*), `_release` inserts the sequence's
   full computed blocks into the tree, then drops the sequence's refs. A preempted
   sequence therefore donates its KV to the cache. If those blocks aren't evicted before
@@ -540,3 +544,68 @@ under load, along with cached and evicted block counts.
 - *Evicting partial leaves.* Eviction removes a whole leaf even if fewer blocks are
   needed. That's slightly over-eager but simpler, and the evicted blocks become free
   anyway.
+
+## M7: Benchmarks
+
+**What was built.**
+
+- `bench/run_bench.py`: an open-loop load generator for the engine. Arrival times are
+  fixed in advance (Poisson at a given rate, or all at t=0). Between engine steps the
+  driver submits every request whose time has passed, and it timestamps tokens right
+  after the step that produced them.
+- `bench/workloads.py` gained the multi-turn **chat** workload: a 512-token shared
+  system prompt, with each turn containing the earlier ones.
+- `bench/baseline_hf.py` now takes the same `--workload` and `--rate` arguments, so both
+  engines are driven by identical request lists and arrival times.
+- `bench/report.py` renders the JSONL as Markdown tables.
+- `bench/profile_decode.py` breaks down a decode step.
+- The matrices are `bench/run_m7_mps.sh` (dev Mac, run) and `bench/run_m7_gpu.sh`
+  (rented GPU, **not yet run**).
+
+**Why open-loop.** A closed-loop client sends its next request only after the last one
+completes, so a slow server automatically receives less load and looks better than it
+is. With open-loop arrivals, queueing shows up honestly as TTFT. HF static batching at
+2 req/s is the clearest example: it delivers only 0.94 req/s and TTFT p50 reaches 19 s.
+
+**What the benchmarks changed in the engine.**
+
+1. **Paged-attention cost.** Profiling a decode step (batch 32, context 400) showed
+   attention taking 52 of 73 ms in the forward pass. `repeat_interleave`-ing 2 KV heads
+   up to 14 cost more than the attention itself, and the block gather copied twice (the
+   index, then a permute+reshape). Two changes:
+   - `F.scaled_dot_product_attention(enable_gqa=True)`, which broadcasts KV heads
+     instead of copying them.
+   - A **token-major block layout**, `kv[layer, block, K|V, offset, kv_head, dim]`, so
+     the gathered `[B, blocks, 16, KVH, D]` is already `[B, tokens, KVH, D]` in memory
+     and the transpose to `[B, KVH, tokens, D]` is a view. This departs from the
+     head-major layout in the original plan and is justified by measurement.
+
+   Together they cut the step from 97.5 to 58.9 ms, and offline throughput rose from
+   235.6 to 274.5 tok/s. All correctness tests still pass.
+2. **The prefix cache missed concurrent sharing.** Blocks entered the radix tree only
+   when a sequence was released. With 64 chat requests arriving at once, all were
+   admitted before any finished, so the hit rate was **0%** despite a shared 512-token
+   system prompt. The fix, `Scheduler.cache_computed`, inserts blocks right after
+   prefill. Requests admitted in later prefill steps of the same burst then reuse them:
+   the hit rate rose to 74.3% and throughput by 37%. A scheduler regression test covers
+   exactly this burst case. The ref-count invariant is unchanged, because the tree simply
+   holds its ref earlier.
+
+**Known weaknesses the numbers expose** (inputs to M8):
+
+- **TPOT is 4–5× HF's under load.** Prefill-priority steps pause every running decode
+  whenever prompts arrive, and the PyTorch gather makes a step's cost grow with
+  batch × context. Chunked prefill addresses the first. A fused paged-attention kernel
+  and CUDA graphs address the second: the non-attention forward is ~21 ms at batch 32,
+  mostly per-kernel launch overhead on MPS.
+- **About 14 ms per step outside the forward pass** goes to the LM head over a
+  151,936-token vocabulary, sampling, and Python batch construction.
+- **The KV pool is oversized for these workloads.** It's 2 GB, but active use peaked at
+  27.5%, so peak-memory comparisons against HF are configuration, not need.
+
+**Measurement hygiene, learned the hard way.**
+
+- *Power state.* Laptop throttling moved absolute numbers by up to ~15% when the machine
+  was plugged in mid-run. The matrix was rerun entirely on AC, and power source and Low
+  Power Mode are now recorded in every result.
+- *Variance between sessions* is about 6%. Only rows measured back to back are compared.

@@ -184,6 +184,20 @@ class Scheduler:
             self.cache.evict(n - self.blocks.num_free)
         return self.blocks.num_free >= n
 
+    def cache_computed(self, seqs: list[Sequence]) -> None:
+        """Publish freshly prefilled blocks to the prefix cache while the sequences run.
+
+        Without this, a prefix becomes shareable only when its sequence finishes, so
+        requests that arrive together (e.g. a burst sharing one system prompt) all
+        recompute it. The cache takes its own ref; the sequence keeps its own.
+        """
+        if self.cache is None:
+            return
+        bs = self.blocks.block_size
+        for seq in seqs:
+            k = seq.num_cached // bs
+            self.cache.insert(seq.all_tokens[: k * bs], seq.block_table[:k])
+
     def _release(self, seq: Sequence) -> None:
         """Give up a sequence's blocks; its full, computed blocks go into the cache."""
         if self.cache is not None:

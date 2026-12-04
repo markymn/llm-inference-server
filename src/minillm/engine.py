@@ -147,6 +147,8 @@ class Engine:
             self.stats.decode_tokens += fed
 
         logits = self.runner.run(step.seqs)
+        if step.is_prefill:
+            self.scheduler.cache_computed(step.seqs)  # M6: share prefixes with later arrivals
         tokens = sample(
             logits,
             [s.params for s in step.seqs],
